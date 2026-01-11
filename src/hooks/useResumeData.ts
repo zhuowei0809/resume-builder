@@ -183,6 +183,7 @@ export function useResumeData() {
         removeEducation,
         addSkill,
         updateSkill,
-        removeSkill
+        removeSkill,
+        setAllData: setResumeData
     }
 }
