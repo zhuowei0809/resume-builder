@@ -20,6 +20,7 @@ function App() {
   const [user, setUser] = useState<User | null>(null)
   const [loading, setLoading] = useState(true)
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'error' | null>(null)
+  const [lastSavedTime, setLastSavedTime] = useState<Date | null>(null)
   const [resumeId, setResumeId] = useState<string | null>(null)
   const resumeRef = useRef<HTMLDivElement>(null)
 
@@ -40,6 +41,18 @@ function App() {
     removeSkill,
     setAllData
   } = useResumeData()
+
+  // 使用 Ref 追踪最新数据，供定时器使用
+  const resumeDataRef = useRef(resumeData)
+  const resumeIdRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    resumeDataRef.current = resumeData
+  }, [resumeData])
+
+  useEffect(() => {
+    resumeIdRef.current = resumeId
+  }, [resumeId])
 
   // 1. 检查登录状态并加载数据
   useEffect(() => {
@@ -67,92 +80,109 @@ function App() {
   // 2. 加载用户最新的简历数据
   const fetchLatestResume = async (userId: string) => {
     try {
-      const { data, error } = await supabase
+      const { data } = await supabase
         .from('resumes')
         .select('*')
         .eq('user_id', userId)
         .order('updated_at', { ascending: false })
         .limit(1)
-        .single() // 如果没有数据可能会抛错，需要catch
+        .single()
 
       if (data) {
         setResumeId(data.id)
         if (data.content && Object.keys(data.content).length > 0) {
           setAllData(data.content as any)
         }
+        setLastSavedTime(new Date(data.updated_at))
+        setSaveStatus('saved')
       }
     } catch (error) {
-      // 这里的error通常是 "JSON object requested, multiple (or no) rows returned"，表示没数据，这对新用户是正常的
-      // console.log('No existing resume found, starting fresh.')
+      // expected for new users
     } finally {
       setLoading(false)
     }
   }
 
-  // 3. 自动保存逻辑 (防抖)
+  // 核心保存功能
+  const saveResumeToCloud = async () => {
+    if (!user) return
+
+    setSaveStatus('saving')
+    try {
+      const currentData = resumeDataRef.current
+      const currentId = resumeIdRef.current
+
+      const payload = {
+        user_id: user.id,
+        content: currentData,
+        title: currentData.personalInfo.name ? `${currentData.personalInfo.name}的简历` : '我的简历',
+        updated_at: new Date().toISOString()
+      }
+
+      let newId = currentId
+
+      if (currentId) {
+        // 更新现有简历
+        const { error } = await supabase
+          .from('resumes')
+          .update(payload)
+          .eq('id', currentId)
+        if (error) throw error
+      } else {
+        // 创建新简历
+        const { data, error } = await supabase
+          .from('resumes')
+          .insert(payload)
+          .select()
+          .single()
+
+        if (error) throw error
+        if (data) {
+          setResumeId(data.id)
+          newId = data.id
+        }
+      }
+
+      setLastSavedTime(new Date())
+      setSaveStatus('saved')
+      console.log('Auto-saved successfully')
+    } catch (err) {
+      console.error('Auto-save failed:', err)
+      setSaveStatus('error')
+    }
+  }
+
+  // 3. 自动保存逻辑：每 60 秒执行一次保存
   useEffect(() => {
     if (!user || loading) return
 
-    setSaveStatus('saving')
-    const timer = setTimeout(async () => {
-      try {
-        const payload = {
-          user_id: user.id,
-          content: resumeData,
-          title: resumeData.personalInfo.name ? `${resumeData.personalInfo.name}的简历` : '我的简历',
-          updated_at: new Date().toISOString()
-        }
+    const intervalId = setInterval(() => {
+      saveResumeToCloud()
+    }, 60 * 1000) // 1分钟
 
-        let error
-        if (resumeId) {
-          // 更新现有简历
-          const { error: updateError } = await supabase
-            .from('resumes')
-            .update(payload)
-            .eq('id', resumeId)
-          error = updateError
-        } else {
-          // 创建新简历
-          const { data, error: insertError } = await supabase
-            .from('resumes')
-            .insert(payload)
-            .select()
-            .single()
+    // 同时监听页面关闭，尝试保存
+    const handleBeforeUnload = () => {
+      saveResumeToCloud()
+    }
+    window.addEventListener('beforeunload', handleBeforeUnload)
 
-          if (data) {
-            setResumeId(data.id)
-          }
-          error = insertError
-        }
-
-        if (error) throw error
-        setSaveStatus('saved')
-      } catch (err) {
-        console.error('Auto-save failed:', err)
-        setSaveStatus('error')
-      }
-    }, 2000) // 2秒无操作后保存
-
-    return () => clearTimeout(timer)
-  }, [resumeData, user, resumeId, loading])
+    return () => {
+      clearInterval(intervalId)
+      window.removeEventListener('beforeunload', handleBeforeUnload)
+    }
+  }, [user, loading])
 
   // 获取 IP 地址并记录日志
   const logUsage = async () => {
     if (!user) return
-
     try {
       const ipRes = await fetch('https://api.ipify.org?format=json')
       const ipData = await ipRes.json()
-
-      const { error } = await supabase
-        .from('resume_usage_logs')
-        .insert({
-          user_id: user.id,
-          ip_address: ipData.ip,
-          created_at: new Date().toISOString()
-        })
-
-      if (error) console.error('Logging error:', error)
+      await supabase.from('resume_usage_logs').insert({
+        user_id: user.id,
+        ip_address: ipData.ip,
+        created_at: new Date().toISOString()
+      })
     } catch (err) {
       console.error('Failed to log usage:', err)
     }
@@ -163,6 +193,9 @@ function App() {
     const element = resumeRef.current
     if (!element) return
 
+    // 下载前先保存一次
+    await saveResumeToCloud()
+    // 记录日志
     await logUsage()
 
     const fileName = resumeData.personalInfo.name
@@ -203,23 +236,27 @@ function App() {
             <span className="logo-icon">📝</span>
             <h1>简历生成器</h1>
             {/* 保存状态提示 */}
-            {saveStatus && (
-              <span style={{
-                fontSize: '0.85rem',
-                marginLeft: '15px',
-                padding: '4px 8px',
-                borderRadius: '4px',
-                backgroundColor: saveStatus === 'error' ? '#fee2e2' : '#f3f4f6',
-                color: saveStatus === 'error' ? '#ef4444' : saveStatus === 'saving' ? '#6b7280' : '#10b981',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '4px'
-              }}>
-                {saveStatus === 'saving' && '☁️ 保存中...'}
-                {saveStatus === 'saved' && '✅ 已自动保存'}
-                {saveStatus === 'error' && '❌ 保存失败'}
-              </span>
-            )}
+            <div style={{ display: 'flex', flexDirection: 'column', marginLeft: '15px' }}>
+              {saveStatus && (
+                <span style={{
+                  fontSize: '0.75rem',
+                  padding: '2px 6px',
+                  borderRadius: '4px',
+                  backgroundColor: saveStatus === 'error' ? '#fee2e2' : '#f3f4f6',
+                  color: saveStatus === 'error' ? '#ef4444' : saveStatus === 'saving' ? '#6b7280' : '#10b981',
+                  fontWeight: 500
+                }}>
+                  {saveStatus === 'saving' && '☁️ 正在保存...'}
+                  {saveStatus === 'saved' && '✅ 已同步云端'}
+                  {saveStatus === 'error' && '❌ 保存失败'}
+                </span>
+              )}
+              {lastSavedTime && saveStatus === 'saved' && (
+                <span style={{ fontSize: '0.65rem', color: '#9ca3af', marginTop: '2px' }}>
+                  上次保存: {lastSavedTime.toLocaleTimeString()}
+                </span>
+              )}
+            </div>
           </div>
           <div style={{ display: 'flex', gap: '1rem', alignItems: 'center' }}>
             <span style={{ fontSize: '0.9rem', color: '#666' }}>{user.email}</span>
